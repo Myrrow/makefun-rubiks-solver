@@ -1390,7 +1390,7 @@ function solveFallbackLBL(cube: Cubie): number[] {
 // ---------------------------------------------------------------------------
 const INITIAL_SEARCH_GOAL = 27;
 const FIRST_SOL_BUDGET_PER_PROBLEM = 3_000_000;
-const TOTAL_BUDGET_PER_PROBLEM = 16_000_000;
+const TOTAL_BUDGET_PER_PROBLEM = 26_000_000;
 
 // Tri-state return codes for interruptible Phase 2 and Phase 1 search
 const P2_NONE = 0;
@@ -1409,7 +1409,7 @@ interface WindowSpec {
   readonly weight: number;
 }
 
-// Existing Stage 2, Stage 3, and Stage 4 sliding windows with reserved fixed shares
+// Existing Stage 2, Stage 3, Stage 4, and Stage 5 (short phase-2) sliding windows with reserved fixed shares
 const OPT_WINDOWS: readonly WindowSpec[] = [
   // Stage 2 (Shallow sliding windows, indices 0..4)
   { post: 0, minD1: 11, maxD1: 11, weight: 15 },
@@ -1428,12 +1428,19 @@ const OPT_WINDOWS: readonly WindowSpec[] = [
   { post: 1, minD1: 12, maxD1: 12, weight: 18 },
   { post: 2, minD1: 11, maxD1: 11, weight: 13 },
   { post: 0, minD1: 13, maxD1: 13, weight: 13 },
+  // Stage 5 (d1 + post = 14 short phase-2 windows, indices 14..17):
+  // confirmed gaps (4,10), (3,11), (2,12) plus measured Step-2 winner (5,9)
+  { post: 4, minD1: 10, maxD1: 10, weight: 26 },
+  { post: 3, minD1: 11, maxD1: 11, weight: 24 },
+  { post: 2, minD1: 12, maxD1: 12, weight: 24 },
+  { post: 5, minD1:  9, maxD1:  9, weight: 26 },
 ];
 
 const STAGE2_WINS: readonly number[] = [0, 1, 2, 3, 4];
 const STAGE3_WINS: readonly number[] = [5, 6, 7, 8];
 const STAGE4_WINS: readonly number[] = [9, 10, 11, 12, 13];
-const ALL_OPT_WINS: readonly number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+const STAGE5_WINS: readonly number[] = [14, 15, 16, 17];
+const ALL_OPT_WINS: readonly number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 const N_OPT_SLOTS = OPT_WINDOWS.length * 6;
 
 interface BaseRot {
@@ -2153,7 +2160,8 @@ function runStageWindows(
   }
 }
 
-// Run Stage 2 (if unfinished), Stage 3 (reserved up to 40%), and Stage 4 (guaranteed >=60%, plus unused Stage 3)
+// Run Stage 2 (if unfinished), Stage 3 (reserved up to 40%), Stage 4 (92% while Stage 5 is reserved on >=17-move
+// targets, 100% until finished on <=16), and Stage 5 (8% reserved on >=17-move targets, 100% once Stage 4 completes)
 function runOptSlice(
   prob: ProblemState,
   goalCap: number,
@@ -2164,7 +2172,10 @@ function runOptSlice(
   const sliceEnd = totalWork + sliceBudget;
 
   if (hasUnfinishedInList(prob, STAGE2_WINS, goalCap)) {
-    const s2Share = (hasUnfinishedInList(prob, STAGE3_WINS, goalCap) || hasUnfinishedInList(prob, STAGE4_WINS, goalCap))
+    const hasLater = hasUnfinishedInList(prob, STAGE3_WINS, goalCap)
+      || hasUnfinishedInList(prob, STAGE4_WINS, goalCap)
+      || hasUnfinishedInList(prob, STAGE5_WINS, goalCap);
+    const s2Share = hasLater
       ? Math.max(1, Math.floor((sliceEnd - totalWork) * 0.15))
       : (sliceEnd - totalWork);
     runStageWindows(prob, STAGE2_WINS, goalCap, Math.min(sliceEnd - totalWork, s2Share), stopBelowLen);
@@ -2173,16 +2184,29 @@ function runOptSlice(
 
   const hasS3 = hasUnfinishedInList(prob, STAGE3_WINS, goalCap);
   const hasS4 = hasUnfinishedInList(prob, STAGE4_WINS, goalCap);
+  const hasS5 = hasUnfinishedInList(prob, STAGE5_WINS, goalCap);
   if (hasS3) {
-    const s3Budget = hasS4
+    const s3Budget = (hasS4 || hasS5)
       ? Math.max(1, Math.floor((sliceEnd - totalWork) * 0.40))
       : (sliceEnd - totalWork);
     runStageWindows(prob, STAGE3_WINS, goalCap, Math.min(sliceEnd - totalWork, s3Budget), stopBelowLen);
   }
   if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || totalWork >= sliceEnd) return;
 
-  if (hasUnfinishedInList(prob, STAGE4_WINS, goalCap)) {
-    runStageWindows(prob, STAGE4_WINS, goalCap, sliceEnd - totalWork, stopBelowLen);
+  const hasS4b = hasUnfinishedInList(prob, STAGE4_WINS, goalCap);
+  const hasS5b = hasUnfinishedInList(prob, STAGE5_WINS, goalCap);
+  if (hasS4b) {
+    const s4Budget = (hasS5b && prob.bestLen >= 17)
+      ? Math.max(1, Math.floor((sliceEnd - totalWork) * 0.92))
+      : (sliceEnd - totalWork);
+    runStageWindows(prob, STAGE4_WINS, goalCap, Math.min(sliceEnd - totalWork, s4Budget), stopBelowLen);
+  }
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || totalWork >= sliceEnd) return;
+
+  if (hasUnfinishedInList(prob, STAGE5_WINS, goalCap)) {
+    if (prob.bestLen >= 17 || !hasUnfinishedInList(prob, STAGE4_WINS, goalCap)) {
+      runStageWindows(prob, STAGE5_WINS, goalCap, sliceEnd - totalWork, stopBelowLen);
+    }
   }
 }
 
@@ -2261,11 +2285,11 @@ function solveAllProblems(problems: ProblemState[]): void {
     }
   };
 
-  runTier(20, 10000, 24_000_000);
-  runTier(19, 19, 24_000_000);
-  runTier(18, 18, 24_000_000);
-  runTier(17, 17, 16_000_000);
-  runTier(16, 16, 8_500_000);
+  runTier(20, 10000, 44_000_000);
+  runTier(19, 19, 44_000_000);
+  runTier(18, 18, 44_000_000);
+  runTier(17, 17, 20_000_000);
+  runTier(16, 16, 9_000_000);
   runTier(15, 15, 4_000_000);
 
   // Step 2c: Surplus rounds from the shared budget, always prioritizing the longest remaining unfinished tier
