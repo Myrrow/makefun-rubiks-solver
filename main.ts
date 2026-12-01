@@ -1558,14 +1558,13 @@ function solveCube(cube: Cubie): number[] {
   for (let d1 = 11; bestSol.length === 0 && d1 <= 14; d1++) {
     runWindowRange(0, d1, d1, 6_000_000);
   }
-  if (bestSol.length > 0 && maxTotalGoal > 18) maxTotalGoal = 18;
-
   // Stage 2: Single-walk exact-table shallow sliding windows across ALL 129,000+ G1 entry points (~85 ms total!)
   if (work < effectiveBudget()) runWindowRange(0, 11, 11, effectiveBudget() - work);
   if (work < effectiveBudget()) runWindowRange(1, 11, 11, effectiveBudget() - work);
   if (work < effectiveBudget()) runWindowRange(2, 0, 9, effectiveBudget() - work);
   if (work < effectiveBudget()) runWindowRange(3, 0, 8, effectiveBudget() - work);
   if (work < effectiveBudget()) runWindowRange(4, 0, 7, effectiveBudget() - work);
+  if (bestSol.length > 0 && maxTotalGoal > 18) maxTotalGoal = 18;
 
   // Stage 3: Complete d1+post = 12 coverage across all 5 offsets 0..4 (~300 ms total!)
   if (work < effectiveBudget()) runWindowRange(0, 12, 12, effectiveBudget() - work);
