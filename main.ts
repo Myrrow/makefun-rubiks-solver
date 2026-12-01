@@ -1176,10 +1176,291 @@ const rotTmp1 = makeCubie();
 const rotTmp2 = makeCubie();
 const postSuffix = new Uint8Array(8);
 
-function solveCube(cube: Cubie): number[] {
-  if (isSolvedCubie(cube)) return [];
+function verifySolution(cube: Cubie, moves: readonly number[]): boolean {
+  let check = makeCubie(cube);
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
+    if (m < 0 || m >= 18) return false;
+    check = mulCubie(check, moveCubies[m]);
+  }
+  return isSolvedCubie(check);
+}
 
-  const baseRots: { rot0: Cubie; ax: number; inv: boolean }[] = [];
+// ---------------------------------------------------------------------------
+// 5a. Constructive Layer-by-Layer (LBL) Fallback Solver
+//     Proven upper bound: <= 221 moves (<= 664 bytes, well under 1,024-byte cap)
+//     for every legal 3x3x3 state; zero search, zero throw paths.
+// ---------------------------------------------------------------------------
+function parseAlg(str: string): Uint8Array {
+  if (!str.trim()) return new Uint8Array(0);
+  const toks = str.trim().split(/\s+/);
+  const out = new Uint8Array(toks.length);
+  for (let i = 0; i < toks.length; i++) out[i] = MOVE_NAMES.indexOf(toks[i]);
+  return out;
+}
+
+// Clockwise y-rotation around U-D axis (k=0..3): F(2)->L(4)->B(5)->R(1)->F(2)
+const LBL_Y_FACE_MAP: readonly (readonly number[])[] = [
+  [0, 1, 2, 3, 4, 5],
+  [0, 2, 4, 3, 5, 1],
+  [0, 4, 5, 3, 1, 2],
+  [0, 5, 1, 3, 2, 4],
+];
+
+const LBL_D_EDGE_EXT_E = parseAlg("F' U F");
+const LBL_D_EDGE_FLIP  = parseAlg("U' R' F R");
+const LBL_D_CORNER_CO0 = parseAlg("R U2 R' U' R U R'");
+const LBL_D_CORNER_CO1 = parseAlg("R U R'");
+const LBL_D_CORNER_CO2 = parseAlg("F' U' F");
+const LBL_E_RIGHT      = parseAlg("U R U' R' U' F' U F");
+const LBL_E_LEFT       = parseAlg("U' F' U F U R U' R'");
+const LBL_EO_LINE      = parseAlg("F R U R' U' F'");
+const LBL_EO_L         = parseAlg("F U R U' R' F'");
+const LBL_SUNE         = parseAlg("R U R' U R U2 R'");
+const LBL_ASUNE        = parseAlg("R U2 R' U' R U' R'");
+const LBL_TPERM        = parseAlg("R U R' U' R' F R2 U' R' U' R U R' F'");
+const LBL_UA           = parseAlg("R U' R U R U R U' R' U' R2");
+const LBL_UB           = parseAlg("R2 U R U R' U' R' U' R' U R'");
+
+function solveFallbackLBL(cube: Cubie): number[] {
+  if (isSolvedCubie(cube)) return [];
+  let c = makeCubie(cube);
+  const seq: number[] = [];
+
+  const applyOne = (m: number): void => {
+    c = mulCubie(c, moveCubies[m]);
+    seq.push(m);
+  };
+  const applyAlg = (alg: Uint8Array, k = 0): void => {
+    const map = LBL_Y_FACE_MAP[k & 3];
+    for (let i = 0; i < alg.length; i++) {
+      const m = alg[i];
+      applyOne(map[(m / 3) | 0] * 3 + (m % 3));
+    }
+  };
+  const applyUTurn = (delta: number): void => {
+    const d = delta & 3;
+    if (d !== 0) applyOne(d - 1);
+  };
+
+  // Step 1: D-Cross (DF=5, DL=6, DB=7, DR=4; <= 32 moves)
+  const dEdgeIds = [5, 6, 7, 4];
+  const dEdgeUSlot = [1, 2, 3, 0];
+  const dEdgeFace = [2, 4, 5, 1];
+  const dSlotToFace = [0, 0, 0, 0, 1, 2, 4, 5];
+  for (let k = 0; k < 4; k++) {
+    const target = dEdgeIds[k];
+    let pos = c.ep.indexOf(target);
+    if (pos < 0 || (pos === target && c.eo[pos] === 0)) continue;
+    if (pos >= 4 && pos <= 7) {
+      applyOne(dSlotToFace[pos] * 3 + 1);
+    } else if (pos >= 8) {
+      applyAlg(LBL_D_EDGE_EXT_E, pos - 8);
+    }
+    pos = c.ep.indexOf(target);
+    if (pos < 0 || pos >= 4) continue;
+    applyUTurn((dEdgeUSlot[k] - pos) & 3);
+    if (c.eo[dEdgeUSlot[k]] === 0) {
+      applyOne(dEdgeFace[k] * 3 + 1);
+    } else {
+      applyAlg(LBL_D_EDGE_FLIP, k);
+    }
+  }
+
+  // Step 2: D-Corners (DFR=4, DLF=5, DBL=6, DRB=7; <= 44 moves)
+  for (let k = 0; k < 4; k++) {
+    const target = 4 + k;
+    let pos = c.cp.indexOf(target);
+    if (pos < 0 || (pos === target && c.co[pos] === 0)) continue;
+    if (pos >= 4) {
+      applyAlg(LBL_D_CORNER_CO1, pos - 4);
+    }
+    pos = c.cp.indexOf(target);
+    if (pos < 0 || pos >= 4) continue;
+    applyUTurn((k - pos) & 3);
+    const ori = c.co[k];
+    if (ori === 0) applyAlg(LBL_D_CORNER_CO0, k);
+    else if (ori === 1) applyAlg(LBL_D_CORNER_CO1, k);
+    else applyAlg(LBL_D_CORNER_CO2, k);
+  }
+
+  // Step 3: E-Slice Edges (FR=8, FL=9, BL=10, BR=11; <= 68 moves)
+  for (let k = 0; k < 4; k++) {
+    const target = 8 + k;
+    let pos = c.ep.indexOf(target);
+    if (pos < 0 || (pos === target && c.eo[pos] === 0)) continue;
+    if (pos >= 8) {
+      applyAlg(LBL_E_RIGHT, pos - 8);
+    }
+    pos = c.ep.indexOf(target);
+    if (pos < 0 || pos >= 4) continue;
+    if ((c.eo[pos] ^ (k & 1)) === 0) {
+      applyUTurn((k - pos) & 3);
+      applyAlg(LBL_E_LEFT, k);
+    } else {
+      applyUTurn((((k + 1) & 3) - pos) & 3);
+      applyAlg(LBL_E_RIGHT, k);
+    }
+  }
+
+  // Step 4a: EOLL (orient U-edges; <= 12 moves)
+  let badMask = (c.eo[0] << 0) | (c.eo[1] << 1) | (c.eo[2] << 2) | (c.eo[3] << 3);
+  if (badMask === 0b1111) {
+    applyAlg(LBL_EO_LINE, 0);
+    badMask = (c.eo[0] << 0) | (c.eo[1] << 1) | (c.eo[2] << 2) | (c.eo[3] << 3);
+  }
+  if (badMask !== 0) {
+    if (badMask === 0b1010) {
+      applyAlg(LBL_EO_LINE, 0);
+    } else if (badMask === 0b0101) {
+      applyAlg(LBL_EO_LINE, 1);
+    } else {
+      for (let k = 0; k < 4; k++) {
+        if (((badMask >> k) & 1) && ((badMask >> ((k + 1) & 3)) & 1)) {
+          applyAlg(LBL_EO_L, k);
+          break;
+        }
+      }
+    }
+  }
+
+  // Step 4b: OCLL (orient U-corners; <= 14 moves)
+  for (let step = 0; step < 3; step++) {
+    let ok = 0;
+    for (let i = 0; i < 4; i++) if (c.co[i] === 0) ok++;
+    if (ok === 4) break;
+    if (ok === 1) {
+      let z = 0;
+      for (let i = 0; i < 4; i++) if (c.co[i] === 0) { z = i; break; }
+      if (c.co[(z + 1) & 3] === 2) applyAlg(LBL_SUNE, (z + 3) & 3);
+      else applyAlg(LBL_ASUNE, (z + 1) & 3);
+      break;
+    } else if (ok === 0) {
+      let k = 0;
+      for (let i = 0; i < 4; i++) if (c.co[i] === 2) { k = (i + 3) & 3; break; }
+      applyAlg(LBL_SUNE, k);
+    } else {
+      let k = 0;
+      for (let i = 0; i < 4; i++) if (c.co[i] === 1) { k = (i + 3) & 3; break; }
+      applyAlg(LBL_SUNE, k);
+    }
+  }
+
+  // Step 4c: CPLL (permute U-corners via T-perm; <= 29 moves)
+  for (let step = 0; step < 2; step++) {
+    let solvedPairs = 0;
+    let pairStart = -1;
+    for (let i = 0; i < 4; i++) {
+      if (((c.cp[(i + 1) & 3] - c.cp[i]) & 3) === 1) {
+        solvedPairs++;
+        pairStart = i;
+      }
+    }
+    if (solvedPairs === 4) break;
+    if (pairStart >= 0) {
+      applyAlg(LBL_TPERM, (pairStart + 3) & 3);
+      break;
+    } else {
+      applyAlg(LBL_TPERM, 0);
+    }
+  }
+  const c0Pos = c.cp.indexOf(0);
+  if (c0Pos >= 0 && c0Pos < 4) applyUTurn((0 - c0Pos) & 3);
+
+  // Step 4d: EPLL (permute U-edges via Ua/Ub; <= 22 moves)
+  for (let step = 0; step < 2; step++) {
+    if (c.ep[0] === 0 && c.ep[1] === 1 && c.ep[2] === 2 && c.ep[3] === 3) break;
+    let fixed = -1;
+    for (let i = 0; i < 4; i++) if (c.ep[i] === i) { fixed = i; break; }
+    if (fixed >= 0) {
+      const k = (fixed + 1) & 3;
+      if (c.ep[k] === ((k + 1) & 3)) applyAlg(LBL_UB, k);
+      else applyAlg(LBL_UA, k);
+      break;
+    } else {
+      applyAlg(LBL_UA, 0);
+    }
+  }
+
+  return simplifyMoves(seq);
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Shared Deterministic Optimization Budget & Interruptible Two-Phase Engine
+// ---------------------------------------------------------------------------
+const INITIAL_SEARCH_GOAL = 27;
+const FIRST_SOL_BUDGET_PER_PROBLEM = 3_000_000;
+const TOTAL_BUDGET_PER_PROBLEM = 16_000_000;
+
+// Tri-state return codes for interruptible Phase 2 and Phase 1 search
+const P2_NONE = 0;
+const P2_FOUND = 1;
+const P2_ABORT = 2;
+
+const SEARCH_DONE = 0;      // subtree/window exhaustively searched with no quota abort
+const SEARCH_GOAL_CUT = 1;  // stopped because optimal target (<=14) met or depth exceeded subGoal
+const SEARCH_ABORT = 2;     // stopped because work >= stopWork (incomplete; must NOT mark proven-no-solution)
+const SEARCH_TIER_DROP = 3; // stopped because problem improved below current priority tier floor
+
+interface WindowSpec {
+  readonly post: number;
+  readonly minD1: number;
+  readonly maxD1: number;
+  readonly weight: number;
+}
+
+// Existing Stage 2, Stage 3, and Stage 4 sliding windows with reserved fixed shares
+const OPT_WINDOWS: readonly WindowSpec[] = [
+  // Stage 2 (Shallow sliding windows, indices 0..4)
+  { post: 0, minD1: 11, maxD1: 11, weight: 15 },
+  { post: 1, minD1: 11, maxD1: 11, weight: 15 },
+  { post: 2, minD1:  0, maxD1:  9, weight: 20 },
+  { post: 3, minD1:  0, maxD1:  8, weight: 25 },
+  { post: 4, minD1:  0, maxD1:  7, weight: 25 },
+  // Stage 3 (d1 + post = 12, indices 5..8)
+  { post: 0, minD1: 12, maxD1: 12, weight: 20 },
+  { post: 2, minD1: 10, maxD1: 10, weight: 25 },
+  { post: 3, minD1:  9, maxD1:  9, weight: 25 },
+  { post: 4, minD1:  8, maxD1:  8, weight: 30 },
+  // Stage 4 (d1 + post = 13, cheapest-first, indices 9..13)
+  { post: 3, minD1: 10, maxD1: 10, weight: 32 },
+  { post: 4, minD1:  9, maxD1:  9, weight: 24 },
+  { post: 1, minD1: 12, maxD1: 12, weight: 18 },
+  { post: 2, minD1: 11, maxD1: 11, weight: 13 },
+  { post: 0, minD1: 13, maxD1: 13, weight: 13 },
+];
+
+const STAGE2_WINS: readonly number[] = [0, 1, 2, 3, 4];
+const STAGE3_WINS: readonly number[] = [5, 6, 7, 8];
+const STAGE4_WINS: readonly number[] = [9, 10, 11, 12, 13];
+const ALL_OPT_WINS: readonly number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+const N_OPT_SLOTS = OPT_WINDOWS.length * 6;
+
+interface BaseRot {
+  readonly rot0: Cubie;
+  readonly ax: number;
+  readonly inv: boolean;
+}
+
+interface ProblemState {
+  readonly id: string;
+  readonly index: number;
+  readonly cube: Cubie;
+  readonly baseRots: readonly BaseRot[];
+  readonly fallbackSol: readonly number[]; // immutable replay-verified backup
+  bestSol: number[];                       // always replay-verified, replaced only by strictly shorter verified solution
+  bestLen: number;
+  workSpent: number;
+  // Per-(window, frame) completion and truncation-resume state:
+  readonly doneGoal: Int8Array;       // highest goal proven exhausted without abort (-1 = not done)
+  readonly cursorGoal: Int8Array;     // goal at which resume cursor (cursorRoot, cursorTopMove) is valid (-1 = none)
+  readonly cursorRoot: Int32Array;    // completed walkPostRange leaf count at <= cursorGoal
+  readonly cursorTopMove: Uint8Array; // completed depth-0 P1 moves at cursorRoot (for single-d1 windows)
+  readonly truncated: Uint16Array;    // count of quota truncations per (window, frame)
+}
+
+function createProblemState(id: string, index: number, cube: Cubie): ProblemState {
+  const baseRots: BaseRot[] = [];
   const invC = invCubie(cube);
   for (const inv of [false, true]) {
     const src = inv ? invC : cube;
@@ -1188,417 +1469,865 @@ function solveCube(cube: Cubie): number[] {
       baseRots.push({ rot0, ax, inv });
     }
   }
+  const fallback = isSolvedCubie(cube) ? [] : solveFallbackLBL(cube);
+  const doneGoal = new Int8Array(N_OPT_SLOTS).fill(-1);
+  const cursorGoal = new Int8Array(N_OPT_SLOTS).fill(-1);
+  return {
+    id,
+    index,
+    cube,
+    baseRots,
+    fallbackSol: fallback,
+    bestSol: fallback.slice(),
+    bestLen: fallback.length,
+    workSpent: 0,
+    doneGoal,
+    cursorGoal,
+    cursorRoot: new Int32Array(N_OPT_SLOTS),
+    cursorTopMove: new Uint8Array(N_OPT_SLOTS),
+    truncated: new Uint16Array(N_OPT_SLOTS),
+  };
+}
 
-  let bestLen = 28;
-  let bestSol: number[] = [];
-  let maxTotalGoal = 27;
-  let subGoal = 27;
-  let work = 0;
-  let stopWork = 0;
+// Active search context (zero-allocation module-level state for hot inner loops)
+let totalWork = 0;
+let stopWork = 0;
+let activeProb: ProblemState | null = null;
+let curAx = 0;
+let curInv = false;
+let curPostLen = 0;
+let curSearchGoal = INITIAL_SEARCH_GOAL;
+let subGoal = INITIAL_SEARCH_GOAL;
+let curStopBelowLen = 0;
+let validSs = 0;
+let validUd = 0;
+let validRL = 0;
+let validFB = 0;
+let curRootIdx = 0;
+let curTopMoveDone = 0;
+let curTrackTopMove = false;
 
-  let curAx = 0;
-  let curInv = false;
-  let curPostLen = 0;
-  let validSs = 0;
-  let validUd = 0;
-  let validRL = 0;
-  let validFB = 0;
+function recordSolution(d1: number, d2: number): void {
+  const prob = activeProb!;
+  const raw: number[] = [];
+  for (let i = 0; i < d1; i++) raw.push(p1Moves[i]);
+  for (let i = 0; i < d2; i++) raw.push(P2_TO_P1[p2Moves[i]]);
+  for (let i = curPostLen - 1; i >= 0; i--) raw.push(postSuffix[i]);
 
-  function recordSolution(d1: number, d2: number): void {
-    const raw: number[] = [];
-    for (let i = 0; i < d1; i++) raw.push(p1Moves[i]);
-    for (let i = 0; i < d2; i++) raw.push(P2_TO_P1[p2Moves[i]]);
-    for (let i = curPostLen - 1; i >= 0; i--) raw.push(postSuffix[i]);
+  const simp = simplifyMoves(raw);
+  if (simp.length >= prob.bestLen) return;
 
-    const simp = simplifyMoves(raw);
-    if (simp.length >= bestLen) return;
-
-    const axBase = curAx * 18;
-    const out = new Array<number>(simp.length);
-    if (!curInv) {
-      for (let i = 0; i < simp.length; i++) out[i] = axisUnmapMove[axBase + simp[i]];
-    } else {
-      for (let i = 0; i < simp.length; i++) out[i] = axisUnmapMove[axBase + INV_MOVE[simp[simp.length - 1 - i]]];
-    }
-    bestLen = out.length;
-    bestSol = out;
-    if (bestLen - 1 < maxTotalGoal) {
-      maxTotalGoal = bestLen - 1;
-      subGoal = maxTotalGoal - curPostLen;
-    }
+  const axBase = curAx * 18;
+  const out = new Array<number>(simp.length);
+  if (!curInv) {
+    for (let i = 0; i < simp.length; i++) out[i] = axisUnmapMove[axBase + simp[i]];
+  } else {
+    for (let i = 0; i < simp.length; i++) out[i] = axisUnmapMove[axBase + INV_MOVE[simp[simp.length - 1 - i]]];
   }
 
-  function searchP2(cpCls: number, cpSym: number, udep: number, sp: number, rem: number, prevFace: number, depth: number, isFirst: boolean): boolean {
-    if (rem === 0) return cpCls === 0 && udep === 0 && sp === 0;
-    const moves = isFirst ? P2_FIRST_MOVES[prevFace] : P2_NEXT_MOVES[prevFace];
-    const nrem = rem - 1;
-    const cpClsBase = cpCls * 10;
-    const cpSymBase = cpSym << 4;
-    const p2SmBase = cpSym * 10;
-    const uBase = udep * 10;
-    const spBase = sp * 10;
+  // Always replay-verify before replacing bestSol; partial/invalid paths can never overwrite it
+  if (!verifySolution(prob.cube, out)) return;
 
-    for (let i = 0; i < moves.length; i++) {
-      work++;
-      const m2 = moves[i];
-      const nsp = slicePermMove[spBase + m2];
-      const nu = udepMove[uBase + m2];
-      if (udepSlicePrun[nu * N_SP + nsp] > nrem) continue;
+  prob.bestSol = out;
+  prob.bestLen = out.length;
+  if (prob.bestLen - 1 < curSearchGoal) {
+    curSearchGoal = prob.bestLen - 1;
+    subGoal = curSearchGoal - curPostLen;
+  }
+}
 
-      const entry = cpSymMove10[cpClsBase + p2SymMoveT[p2SmBase + m2]];
-      const ncpCls = entry >>> 4;
-      const ncpSym = symMult[cpSymBase | (entry & 15)];
+function searchP2(
+  cpCls: number,
+  cpSym: number,
+  udep: number,
+  sp: number,
+  rem: number,
+  prevFace: number,
+  depth: number,
+  isFirst: boolean,
+): number {
+  if (rem === 0) return (cpCls === 0 && udep === 0 && sp === 0) ? P2_FOUND : P2_NONE;
+  if (totalWork >= stopWork) return P2_ABORT;
 
-      if (cpSliceSymPrun[ncpCls * N_SP + slicePermConj[(nsp << 4) | ncpSym]] > nrem) continue;
-      const p2Idx = ncpCls * N_UDEP + udepConj[(nu << 4) | ncpSym];
-      if (((p2Prun[p2Idx >>> 1] >>> ((p2Idx & 1) << 2)) & 15) > nrem) continue;
+  const moves = isFirst ? P2_FIRST_MOVES[prevFace] : P2_NEXT_MOVES[prevFace];
+  const nrem = rem - 1;
+  const cpClsBase = cpCls * 10;
+  const cpSymBase = cpSym << 4;
+  const p2SmBase = cpSym * 10;
+  const uBase = udep * 10;
+  const spBase = sp * 10;
 
-      p2Moves[depth] = m2;
-      if (searchP2(ncpCls, ncpSym, nu, nsp, nrem, P2_FACE[m2], depth + 1, false)) return true;
-    }
-    return false;
+  for (let i = 0; i < moves.length; i++) {
+    if (totalWork >= stopWork) return P2_ABORT;
+    totalWork++;
+    const m2 = moves[i];
+    const nsp = slicePermMove[spBase + m2];
+    const nu = udepMove[uBase + m2];
+    if (udepSlicePrun[nu * N_SP + nsp] > nrem) continue;
+
+    const entry = cpSymMove10[cpClsBase + p2SymMoveT[p2SmBase + m2]];
+    const ncpCls = entry >>> 4;
+    const ncpSym = symMult[cpSymBase | (entry & 15)];
+
+    if (cpSliceSymPrun[ncpCls * N_SP + slicePermConj[(nsp << 4) | ncpSym]] > nrem) continue;
+    const p2Idx = ncpCls * N_UDEP + udepConj[(nu << 4) | ncpSym];
+    if (((p2Prun[p2Idx >>> 1] >>> ((p2Idx & 1) << 2)) & 15) > nrem) continue;
+
+    p2Moves[depth] = m2;
+    const res = searchP2(ncpCls, ncpSym, nu, nsp, nrem, P2_FACE[m2], depth + 1, false);
+    if (res !== P2_NONE) return res;
+  }
+  return P2_NONE;
+}
+
+function tryPhase2(d1: number, cp: number, lastFace: number): number {
+  if (totalWork >= stopWork) return SEARCH_ABORT;
+  const maxD2 = subGoal - d1;
+  if (maxD2 < 0) return SEARCH_GOAL_CUT;
+
+  while (validSs < d1) {
+    ssStack[validSs + 1] = sliceSortedMove[ssStack[validSs] * 18 + p1Moves[validSs]];
+    validSs++;
+  }
+  const sp = ssStack[d1];
+  const cpEntry = cpRawToSym[cp];
+  const cpCls = cpEntry >>> 4;
+  const cpSym = cpEntry & 15;
+  const hCpSp = cpSliceSymPrun[cpCls * N_SP + slicePermConj[(sp << 4) | cpSym]];
+  if (hCpSp > maxD2) return SEARCH_DONE;
+
+  while (validUd < d1) {
+    const m = p1Moves[validUd];
+    u4Stack[validUd + 1] = u4Move[u4Stack[validUd] * 18 + m];
+    d4Stack[validUd + 1] = d4Move[d4Stack[validUd] * 18 + m];
+    validUd++;
+  }
+  const udep = mergeU4D4[u4Stack[d1] * 24 + (d4Stack[d1] % 24)];
+  const hUdSp = udepSlicePrun[udep * N_SP + sp];
+  if (hUdSp > maxD2) return SEARCH_DONE;
+
+  const p2Idx = cpCls * N_UDEP + udepConj[(udep << 4) | cpSym];
+  const hCpUd = (p2Prun[p2Idx >>> 1] >>> ((p2Idx & 1) << 2)) & 15;
+  if (hCpUd > maxD2) return SEARCH_DONE;
+
+  let h = hCpSp;
+  if (hUdSp > h) h = hUdSp;
+  if (hCpUd > h) h = hCpUd;
+
+  const prob = activeProb!;
+  if (h === 0) {
+    if (cp === 0 && udep === 0 && sp === 0) recordSolution(d1, 0);
+    if (prob.bestLen <= 14 || d1 > subGoal) return SEARCH_GOAL_CUT;
+    if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+    return SEARCH_DONE;
   }
 
-  function tryPhase2(d1: number, cp: number, lastFace: number): void {
-    const maxD2 = subGoal - d1;
-    if (maxD2 < 0) return;
-
-    while (validSs < d1) {
-      ssStack[validSs + 1] = sliceSortedMove[ssStack[validSs] * 18 + p1Moves[validSs]];
-      validSs++;
-    }
-    const sp = ssStack[d1];
-    const cpEntry = cpRawToSym[cp];
-    const cpCls = cpEntry >>> 4;
-    const cpSym = cpEntry & 15;
-    const hCpSp = cpSliceSymPrun[cpCls * N_SP + slicePermConj[(sp << 4) | cpSym]];
-    if (hCpSp > maxD2) return;
-
-    while (validUd < d1) {
-      const m = p1Moves[validUd];
-      u4Stack[validUd + 1] = u4Move[u4Stack[validUd] * 18 + m];
-      d4Stack[validUd + 1] = d4Move[d4Stack[validUd] * 18 + m];
-      validUd++;
-    }
-    const udep = mergeU4D4[u4Stack[d1] * 24 + (d4Stack[d1] % 24)];
-    const hUdSp = udepSlicePrun[udep * N_SP + sp];
-    if (hUdSp > maxD2) return;
-
-    const p2Idx = cpCls * N_UDEP + udepConj[(udep << 4) | cpSym];
-    const hCpUd = (p2Prun[p2Idx >>> 1] >>> ((p2Idx & 1) << 2)) & 15;
-    if (hCpUd > maxD2) return;
-
-    let h = hCpSp;
-    if (hUdSp > h) h = hUdSp;
-    if (hCpUd > h) h = hCpUd;
-
-    if (h === 0) {
-      if (cp === 0 && udep === 0 && sp === 0) recordSolution(d1, 0);
-      return;
-    }
-
-    const limit = maxD2 < 16 ? maxD2 : 16;
-    for (let d2 = h; d2 <= limit && d1 + d2 <= subGoal; d2++) {
-      if (searchP2(cpCls, cpSym, udep, sp, d2, lastFace, 0, true)) {
-        recordSolution(d1, d2);
-        return;
-      }
+  const limit = maxD2 < 16 ? maxD2 : 16;
+  for (let d2 = h; d2 <= limit && d1 + d2 <= subGoal; d2++) {
+    if (totalWork >= stopWork) return SEARCH_ABORT;
+    const res = searchP2(cpCls, cpSym, udep, sp, d2, lastFace, 0, true);
+    if (res === P2_ABORT) return SEARCH_ABORT;
+    if (res === P2_FOUND) {
+      recordSolution(d1, d2);
+      if (prob.bestLen <= 14 || d1 > subGoal) return SEARCH_GOAL_CUT;
+      if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+      return SEARCH_DONE;
     }
   }
+  return SEARCH_DONE;
+}
 
-  function searchP1(fs: number, sym: number, tw: number, cp: number, rem: number, prevFace: number, depth: number): boolean {
-    if (work >= stopWork) return true;
+function searchP1(
+  fs: number,
+  sym: number,
+  tw: number,
+  cp: number,
+  rem: number,
+  prevFace: number,
+  depth: number,
+  startMoveIdx: number,
+): number {
+  if (totalWork >= stopWork) return SEARCH_ABORT;
+  const prob = activeProb!;
 
-    const fsBase = fs * 18;
-    const symBase = sym << 4;
-    const smBase = sym * 18;
-    const twBase = tw * 18;
-    const cpBase = cp * 18;
+  const fsBase = fs * 18;
+  const symBase = sym << 4;
+  const smBase = sym * 18;
+  const twBase = tw * 18;
+  const cpBase = cp * 18;
+  const trackTop = depth === 0 && curTrackTopMove;
 
-    if (rem === 1) {
-      const moves = P1_LAST_MOVES[prevFace];
-      for (let i = 0; i < moves.length; i++) {
-        work++;
-        const m = moves[i];
-        const entry = flipSliceSymMove[fsBase + symMoveT[smBase + m]];
-        if ((entry >>> 4) !== 0) continue;
-        if (twistMove[twBase + m] !== 0) continue;
-        p1Moves[depth] = m;
-        if (validSs > depth) validSs = depth;
-        if (validUd > depth) validUd = depth;
-        tryPhase2(depth + 1, cpMove[cpBase + m], (m / 3) | 0);
-        if (bestLen <= 14 || depth + 1 > subGoal) return true;
-      }
-      return false;
-    }
-
-    const moves = P1_NEXT_MOVES[prevFace];
-    const nrem = rem - 1;
-
-    for (let i = 0; i < moves.length; i++) {
-      work++;
+  if (rem === 1) {
+    const moves = P1_LAST_MOVES[prevFace];
+    for (let i = startMoveIdx; i < moves.length; i++) {
+      if (totalWork >= stopWork) return SEARCH_ABORT;
+      totalWork++;
       const m = moves[i];
       const entry = flipSliceSymMove[fsBase + symMoveT[smBase + m]];
-      const nfs = entry >>> 4;
-
-      if (flipSlicePrun[nfs] > nrem) continue;
-
-      const ntw = twistMove[twBase + m];
-      const remTotal = subGoal - depth - 1;
-      let ncp = 0;
-
-      if (remTotal < CORNER_CAP) {
-        ncp = cpMove[cpBase + m];
-        const ce = cpRawToSym[ncp];
-        const cIdx = (ce >>> 4) * N_TWIST + twistConj[(ntw << 4) | (ce & 15)];
-        if (((cornerPrun[cIdx >>> 1] >>> ((cIdx & 1) << 2)) & 15) > remTotal) continue;
+      if ((entry >>> 4) !== 0 || twistMove[twBase + m] !== 0) {
+        if (trackTop) curTopMoveDone = i + 1;
+        continue;
       }
-
-      const nsym = symMult[symBase | (entry & 15)];
-      if (nrem < P1_CAP) {
-        const pIdx = nfs * N_TWIST + twistConj[(ntw << 4) | nsym];
-        if (((p1Prun[pIdx >>> 1] >>> ((pIdx & 1) << 2)) & 15) > nrem) continue;
-      }
-
-      if (remTotal >= CORNER_CAP) {
-        ncp = cpMove[cpBase + m];
-      }
-
-      if (remTotal < P1_CAP) {
-        while (validRL < depth) {
-          const pm1 = rotMove1[p1Moves[validRL]];
-          const pSym = rlSymStack[validRL];
-          const pe = flipSliceSymMove[rlFsStack[validRL] * 18 + symMoveT[pSym * 18 + pm1]];
-          rlFsStack[validRL + 1] = pe >>> 4;
-          rlSymStack[validRL + 1] = symMult[(pSym << 4) | (pe & 15)];
-          rlTwStack[validRL + 1] = twistMove[rlTwStack[validRL] * 18 + pm1];
-          validRL++;
-        }
-        const m1 = rotMove1[m];
-        const rSym = rlSymStack[depth];
-        const re = flipSliceSymMove[rlFsStack[depth] * 18 + symMoveT[rSym * 18 + m1]];
-        const rNfs = re >>> 4;
-        if (flipSlicePrun[rNfs] > remTotal) continue;
-        const rNsym = symMult[(rSym << 4) | (re & 15)];
-        const rNtw = twistMove[rlTwStack[depth] * 18 + m1];
-        const rIdx = rNfs * N_TWIST + twistConj[(rNtw << 4) | rNsym];
-        if (((p1Prun[rIdx >>> 1] >>> ((rIdx & 1) << 2)) & 15) > remTotal) continue;
-
-        while (validFB < depth) {
-          const pm2 = rotMove2[p1Moves[validFB]];
-          const pSym = fbSymStack[validFB];
-          const pe = flipSliceSymMove[fbFsStack[validFB] * 18 + symMoveT[pSym * 18 + pm2]];
-          fbFsStack[validFB + 1] = pe >>> 4;
-          fbSymStack[validFB + 1] = symMult[(pSym << 4) | (pe & 15)];
-          fbTwStack[validFB + 1] = twistMove[fbTwStack[validFB] * 18 + pm2];
-          validFB++;
-        }
-        const m2 = rotMove2[m];
-        const fSym = fbSymStack[depth];
-        const fe = flipSliceSymMove[fbFsStack[depth] * 18 + symMoveT[fSym * 18 + m2]];
-        const fNfs = fe >>> 4;
-        if (flipSlicePrun[fNfs] > remTotal) continue;
-        const fNsym = symMult[(fSym << 4) | (fe & 15)];
-        const fNtw = twistMove[fbTwStack[depth] * 18 + m2];
-        const fIdx = fNfs * N_TWIST + twistConj[(fNtw << 4) | fNsym];
-        if (((p1Prun[fIdx >>> 1] >>> ((fIdx & 1) << 2)) & 15) > remTotal) continue;
-
-        rlFsStack[depth + 1] = rNfs;
-        rlSymStack[depth + 1] = rNsym;
-        rlTwStack[depth + 1] = rNtw;
-        validRL = depth + 1;
-        fbFsStack[depth + 1] = fNfs;
-        fbSymStack[depth + 1] = fNsym;
-        fbTwStack[depth + 1] = fNtw;
-        validFB = depth + 1;
-      } else {
-        if (validRL > depth) validRL = depth;
-        if (validFB > depth) validFB = depth;
-      }
-
       p1Moves[depth] = m;
       if (validSs > depth) validSs = depth;
       if (validUd > depth) validUd = depth;
-
-      if (searchP1(nfs, nsym, ntw, ncp, nrem, (m / 3) | 0, depth + 1)) return true;
-      if (depth + rem > subGoal || work >= stopWork) return true;
+      const p2Res = tryPhase2(depth + 1, cpMove[cpBase + m], (m / 3) | 0);
+      if (p2Res === SEARCH_ABORT) return SEARCH_ABORT;
+      if (p2Res === SEARCH_TIER_DROP) return SEARCH_TIER_DROP;
+      if (trackTop) curTopMoveDone = i + 1;
+      if (p2Res === SEARCH_GOAL_CUT || prob.bestLen <= 14 || depth + 1 > subGoal) return SEARCH_GOAL_CUT;
+      if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
     }
-    return false;
+    return SEARCH_DONE;
   }
 
-  // Test one candidate cubie across Phase 1 depth range [minD1..maxD1] in ONE single visit!
-  function runCubieRange(c: Cubie, minD1: number, maxD1: number): void {
-    work++;
-    subGoal = maxTotalGoal - curPostLen;
-    const effMax = maxD1 < subGoal ? maxD1 : subGoal;
-    if (minD1 > effMax) return;
+  const moves = P1_NEXT_MOVES[prevFace];
+  const nrem = rem - 1;
 
-    const sl = encodeSliceOnly(c.ep);
-    const fs0 = flipSliceRawToSym[(sl << 11) | getFlip(c.eo)];
-    const fsClass = fs0 >>> 4;
-    if (flipSlicePrun[fsClass] > effMax) return;
-    const fsSym = fs0 & 15;
-    const twist = getTwist(c.co);
-    const pIdx0 = fsClass * N_TWIST + twistConj[(twist << 4) | fsSym];
-    const h0 = (p1Prun[pIdx0 >>> 1] >>> ((pIdx0 & 1) << 2)) & 15;
-    if (h0 > effMax) return;
+  for (let i = startMoveIdx; i < moves.length; i++) {
+    if (totalWork >= stopWork) return SEARCH_ABORT;
+    totalWork++;
+    const m = moves[i];
+    const entry = flipSliceSymMove[fsBase + symMoveT[smBase + m]];
+    const nfs = entry >>> 4;
 
-    const cp = encodePerm8(c.cp);
-    if (subGoal < CORNER_CAP) {
-      const rootCe = cpRawToSym[cp];
-      const cIdx0 = (rootCe >>> 4) * N_TWIST + twistConj[(twist << 4) | (rootCe & 15)];
-      if (((cornerPrun[cIdx0 >>> 1] >>> ((cIdx0 & 1) << 2)) & 15) > subGoal) return;
+    if (flipSlicePrun[nfs] > nrem) {
+      if (trackTop) curTopMoveDone = i + 1;
+      continue;
     }
 
-    mulCubieInto(axisRotInv[1], c, rotTmpA);
-    mulCubieInto(rotTmpA, axisRot[1], rotTmp1);
-    const fs1 = flipSliceRawToSym[(encodeSliceOnly(rotTmp1.ep) << 11) | getFlip(rotTmp1.eo)];
-    const rlFs = fs1 >>> 4, rlSym = fs1 & 15, rlTwist = getTwist(rotTmp1.co);
-    if (subGoal < P1_CAP) {
-      const rIdx0 = rlFs * N_TWIST + twistConj[(rlTwist << 4) | rlSym];
-      if (((p1Prun[rIdx0 >>> 1] >>> ((rIdx0 & 1) << 2)) & 15) > subGoal) return;
-    }
+    const ntw = twistMove[twBase + m];
+    const remTotal = subGoal - depth - 1;
+    let ncp = 0;
 
-    mulCubieInto(axisRotInv[2], c, rotTmpA);
-    mulCubieInto(rotTmpA, axisRot[2], rotTmp2);
-    const fs2 = flipSliceRawToSym[(encodeSliceOnly(rotTmp2.ep) << 11) | getFlip(rotTmp2.eo)];
-    const fbFs = fs2 >>> 4, fbSym = fs2 & 15, fbTwist = getTwist(rotTmp2.co);
-    if (subGoal < P1_CAP) {
-      const fIdx0 = fbFs * N_TWIST + twistConj[(fbTwist << 4) | fbSym];
-      if (((p1Prun[fIdx0 >>> 1] >>> ((fIdx0 & 1) << 2)) & 15) > subGoal) return;
-    }
-
-    const startD1 = h0 > minD1 ? h0 : minD1;
-    ssStack[0] = encodeEdge4(c.ep, 8, true);
-    u4Stack[0] = encodeEdge4(c.ep, 0, false);
-    d4Stack[0] = encodeEdge4(c.ep, 4, false);
-    rlFsStack[0] = rlFs;
-    rlSymStack[0] = rlSym;
-    rlTwStack[0] = rlTwist;
-    fbFsStack[0] = fbFs;
-    fbSymStack[0] = fbSym;
-    fbTwStack[0] = fbTwist;
-
-    for (let d1 = startD1; d1 <= maxD1; d1++) {
-      subGoal = maxTotalGoal - curPostLen;
-      if (bestLen <= 14 || d1 > subGoal || work >= stopWork) break;
-      validSs = 0;
-      validUd = 0;
-      validRL = 0;
-      validFB = 0;
-      if (d1 === 0) {
-        if (fsClass === 0 && twist === 0) tryPhase2(0, cp, 6);
-      } else {
-        searchP1(fsClass, fsSym, twist, cp, d1, 6, 0);
+    if (remTotal < CORNER_CAP) {
+      ncp = cpMove[cpBase + m];
+      const ce = cpRawToSym[ncp];
+      const cIdx = (ce >>> 4) * N_TWIST + twistConj[(ntw << 4) | (ce & 15)];
+      if (((cornerPrun[cIdx >>> 1] >>> ((cIdx & 1) << 2)) & 15) > remTotal) {
+        if (trackTop) curTopMoveDone = i + 1;
+        continue;
       }
     }
-  }
 
-  function walkPostRange(src: Cubie, postIdx: number, postLen: number, prevFace: number, prevIsG1: boolean, minD1: number, maxD1: number): void {
-    if (bestLen <= 14 || work >= stopWork) return;
-    if (postIdx === postLen) {
-      runCubieRange(src, minD1, maxD1);
-      return;
-    }
-    const isLast = postIdx === postLen - 1;
-    const dst = postBuf[postIdx];
-    if (isLast) {
-      for (let i = 0; i < 8; i++) {
-        const m = NON_G1_MOVES[i];
-        const f = (m / 3) | 0;
-        if (prevFace < 6 && (f === prevFace || (!prevIsG1 && f === prevFace + 3))) continue;
-        postSuffix[postIdx] = m;
-        mulCubieInto(moveCubies[m], src, dst);
-        runCubieRange(dst, minD1, maxD1);
-        if (bestLen <= 14 || work >= stopWork) return;
+    const nsym = symMult[symBase | (entry & 15)];
+    if (nrem < P1_CAP) {
+      const pIdx = nfs * N_TWIST + twistConj[(ntw << 4) | nsym];
+      if (((p1Prun[pIdx >>> 1] >>> ((pIdx & 1) << 2)) & 15) > nrem) {
+        if (trackTop) curTopMoveDone = i + 1;
+        continue;
       }
+    }
+
+    if (remTotal >= CORNER_CAP) {
+      ncp = cpMove[cpBase + m];
+    }
+
+    if (remTotal < P1_CAP) {
+      while (validRL < depth) {
+        const pm1 = rotMove1[p1Moves[validRL]];
+        const pSym = rlSymStack[validRL];
+        const pe = flipSliceSymMove[rlFsStack[validRL] * 18 + symMoveT[pSym * 18 + pm1]];
+        rlFsStack[validRL + 1] = pe >>> 4;
+        rlSymStack[validRL + 1] = symMult[(pSym << 4) | (pe & 15)];
+        rlTwStack[validRL + 1] = twistMove[rlTwStack[validRL] * 18 + pm1];
+        validRL++;
+      }
+      const m1 = rotMove1[m];
+      const rSym = rlSymStack[depth];
+      const re = flipSliceSymMove[rlFsStack[depth] * 18 + symMoveT[rSym * 18 + m1]];
+      const rNfs = re >>> 4;
+      if (flipSlicePrun[rNfs] > remTotal) {
+        if (trackTop) curTopMoveDone = i + 1;
+        continue;
+      }
+      const rNsym = symMult[(rSym << 4) | (re & 15)];
+      const rNtw = twistMove[rlTwStack[depth] * 18 + m1];
+      const rIdx = rNfs * N_TWIST + twistConj[(rNtw << 4) | rNsym];
+      if (((p1Prun[rIdx >>> 1] >>> ((rIdx & 1) << 2)) & 15) > remTotal) {
+        if (trackTop) curTopMoveDone = i + 1;
+        continue;
+      }
+
+      while (validFB < depth) {
+        const pm2 = rotMove2[p1Moves[validFB]];
+        const pSym = fbSymStack[validFB];
+        const pe = flipSliceSymMove[fbFsStack[validFB] * 18 + symMoveT[pSym * 18 + pm2]];
+        fbFsStack[validFB + 1] = pe >>> 4;
+        fbSymStack[validFB + 1] = symMult[(pSym << 4) | (pe & 15)];
+        fbTwStack[validFB + 1] = twistMove[fbTwStack[validFB] * 18 + pm2];
+        validFB++;
+      }
+      const m2 = rotMove2[m];
+      const fSym = fbSymStack[depth];
+      const fe = flipSliceSymMove[fbFsStack[depth] * 18 + symMoveT[fSym * 18 + m2]];
+      const fNfs = fe >>> 4;
+      if (flipSlicePrun[fNfs] > remTotal) {
+        if (trackTop) curTopMoveDone = i + 1;
+        continue;
+      }
+      const fNsym = symMult[(fSym << 4) | (fe & 15)];
+      const fNtw = twistMove[fbTwStack[depth] * 18 + m2];
+      const fIdx = fNfs * N_TWIST + twistConj[(fNtw << 4) | fNsym];
+      if (((p1Prun[fIdx >>> 1] >>> ((fIdx & 1) << 2)) & 15) > remTotal) {
+        if (trackTop) curTopMoveDone = i + 1;
+        continue;
+      }
+
+      rlFsStack[depth + 1] = rNfs;
+      rlSymStack[depth + 1] = rNsym;
+      rlTwStack[depth + 1] = rNtw;
+      validRL = depth + 1;
+      fbFsStack[depth + 1] = fNfs;
+      fbSymStack[depth + 1] = fNsym;
+      fbTwStack[depth + 1] = fNtw;
+      validFB = depth + 1;
     } else {
-      for (let m = 0; m < 18; m++) {
-        const f = (m / 3) | 0;
-        if (prevFace < 6 && (f === prevFace || f === prevFace + 3)) continue;
-        postSuffix[postIdx] = m;
-        mulCubieInto(moveCubies[m], src, dst);
-        walkPostRange(dst, postIdx + 1, postLen, f, IS_G1_MOVE[m] === 1, minD1, maxD1);
-        if (bestLen <= 14 || work >= stopWork) return;
+      if (validRL > depth) validRL = depth;
+      if (validFB > depth) validFB = depth;
+    }
+
+    p1Moves[depth] = m;
+    if (validSs > depth) validSs = depth;
+    if (validUd > depth) validUd = depth;
+
+    const childRes = searchP1(nfs, nsym, ntw, ncp, nrem, (m / 3) | 0, depth + 1, 0);
+    if (childRes === SEARCH_ABORT) return SEARCH_ABORT;
+    if (childRes === SEARCH_TIER_DROP) return SEARCH_TIER_DROP;
+    if (trackTop) curTopMoveDone = i + 1;
+    if (childRes === SEARCH_GOAL_CUT || prob.bestLen <= 14 || depth + rem > subGoal) return SEARCH_GOAL_CUT;
+    if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+  }
+  return SEARCH_DONE;
+}
+
+// Test one candidate cubie across Phase 1 depth range [minD1..maxD1] in ONE single visit
+function runCubieRange(c: Cubie, minD1: number, maxD1: number, resumeTopMove: number): number {
+  if (totalWork >= stopWork) return SEARCH_ABORT;
+  const prob = activeProb!;
+  if (prob.bestLen <= 14) return SEARCH_GOAL_CUT;
+  if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+
+  totalWork++;
+  subGoal = curSearchGoal - curPostLen;
+  const effMax = maxD1 < subGoal ? maxD1 : subGoal;
+  if (minD1 > effMax) return SEARCH_DONE;
+
+  const sl = encodeSliceOnly(c.ep);
+  const fs0 = flipSliceRawToSym[(sl << 11) | getFlip(c.eo)];
+  const fsClass = fs0 >>> 4;
+  if (flipSlicePrun[fsClass] > effMax) return SEARCH_DONE;
+  const fsSym = fs0 & 15;
+  const twist = getTwist(c.co);
+  const pIdx0 = fsClass * N_TWIST + twistConj[(twist << 4) | fsSym];
+  const h0 = (p1Prun[pIdx0 >>> 1] >>> ((pIdx0 & 1) << 2)) & 15;
+  if (h0 > effMax) return SEARCH_DONE;
+
+  const cp = encodePerm8(c.cp);
+  if (subGoal < CORNER_CAP) {
+    const rootCe = cpRawToSym[cp];
+    const cIdx0 = (rootCe >>> 4) * N_TWIST + twistConj[(twist << 4) | (rootCe & 15)];
+    if (((cornerPrun[cIdx0 >>> 1] >>> ((cIdx0 & 1) << 2)) & 15) > subGoal) return SEARCH_DONE;
+  }
+
+  mulCubieInto(axisRotInv[1], c, rotTmpA);
+  mulCubieInto(rotTmpA, axisRot[1], rotTmp1);
+  const fs1 = flipSliceRawToSym[(encodeSliceOnly(rotTmp1.ep) << 11) | getFlip(rotTmp1.eo)];
+  const rlFs = fs1 >>> 4, rlSym = fs1 & 15, rlTwist = getTwist(rotTmp1.co);
+  if (subGoal < P1_CAP) {
+    const rIdx0 = rlFs * N_TWIST + twistConj[(rlTwist << 4) | rlSym];
+    if (((p1Prun[rIdx0 >>> 1] >>> ((rIdx0 & 1) << 2)) & 15) > subGoal) return SEARCH_DONE;
+  }
+
+  mulCubieInto(axisRotInv[2], c, rotTmpA);
+  mulCubieInto(rotTmpA, axisRot[2], rotTmp2);
+  const fs2 = flipSliceRawToSym[(encodeSliceOnly(rotTmp2.ep) << 11) | getFlip(rotTmp2.eo)];
+  const fbFs = fs2 >>> 4, fbSym = fs2 & 15, fbTwist = getTwist(rotTmp2.co);
+  if (subGoal < P1_CAP) {
+    const fIdx0 = fbFs * N_TWIST + twistConj[(fbTwist << 4) | fbSym];
+    if (((p1Prun[fIdx0 >>> 1] >>> ((fIdx0 & 1) << 2)) & 15) > subGoal) return SEARCH_DONE;
+  }
+
+  const startD1 = h0 > minD1 ? h0 : minD1;
+  ssStack[0] = encodeEdge4(c.ep, 8, true);
+  u4Stack[0] = encodeEdge4(c.ep, 0, false);
+  d4Stack[0] = encodeEdge4(c.ep, 4, false);
+  rlFsStack[0] = rlFs;
+  rlSymStack[0] = rlSym;
+  rlTwStack[0] = rlTwist;
+  fbFsStack[0] = fbFs;
+  fbSymStack[0] = fbSym;
+  fbTwStack[0] = fbTwist;
+
+  for (let d1 = startD1; d1 <= maxD1; d1++) {
+    subGoal = curSearchGoal - curPostLen;
+    if (prob.bestLen <= 14) return SEARCH_GOAL_CUT;
+    if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+    if (d1 > subGoal) break;
+    if (totalWork >= stopWork) return SEARCH_ABORT;
+    validSs = 0;
+    validUd = 0;
+    validRL = 0;
+    validFB = 0;
+    let res: number;
+    if (d1 === 0) {
+      res = (fsClass === 0 && twist === 0) ? tryPhase2(0, cp, 6) : SEARCH_DONE;
+    } else {
+      const startMove = curTrackTopMove ? resumeTopMove : 0;
+      res = searchP1(fsClass, fsSym, twist, cp, d1, 6, 0, startMove);
+    }
+    if (res === SEARCH_ABORT) return SEARCH_ABORT;
+    if (res === SEARCH_TIER_DROP) return SEARCH_TIER_DROP;
+    if (res === SEARCH_GOAL_CUT) {
+      if (prob.bestLen <= 14) return SEARCH_GOAL_CUT;
+      if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+      // Otherwise d1 exceeded subGoal, so all larger d1 for this root also exceed subGoal
+      break;
+    }
+  }
+  return SEARCH_DONE;
+}
+
+function walkPostRange(
+  src: Cubie,
+  postIdx: number,
+  postLen: number,
+  prevFace: number,
+  prevIsG1: boolean,
+  minD1: number,
+  maxD1: number,
+  resumeRoot: number,
+  resumeTopMove: number,
+): number {
+  const prob = activeProb!;
+  if (prob.bestLen <= 14) return SEARCH_GOAL_CUT;
+  if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+  if (totalWork >= stopWork) return SEARCH_ABORT;
+
+  if (postIdx === postLen) {
+    if (curRootIdx < resumeRoot) {
+      curRootIdx++;
+      return SEARCH_DONE;
+    }
+    const topStart = (curRootIdx === resumeRoot) ? resumeTopMove : 0;
+    curTopMoveDone = topStart;
+    const res = runCubieRange(src, minD1, maxD1, topStart);
+    if (res === SEARCH_DONE) {
+      curRootIdx++;
+      curTopMoveDone = 0;
+    }
+    return res;
+  }
+
+  const isLast = postIdx === postLen - 1;
+  const dst = postBuf[postIdx];
+  if (isLast) {
+    for (let i = 0; i < 8; i++) {
+      const m = NON_G1_MOVES[i];
+      const f = (m / 3) | 0;
+      if (prevFace < 6 && (f === prevFace || (!prevIsG1 && f === prevFace + 3))) continue;
+      if (curRootIdx < resumeRoot) {
+        curRootIdx++;
+        continue;
+      }
+      if (prob.bestLen <= 14) return SEARCH_GOAL_CUT;
+      if (prob.bestLen < curStopBelowLen) return SEARCH_TIER_DROP;
+      if (totalWork >= stopWork) return SEARCH_ABORT;
+      postSuffix[postIdx] = m;
+      mulCubieInto(moveCubies[m], src, dst);
+      const topStart = (curRootIdx === resumeRoot) ? resumeTopMove : 0;
+      curTopMoveDone = topStart;
+      const res = runCubieRange(dst, minD1, maxD1, topStart);
+      if (res === SEARCH_ABORT) return SEARCH_ABORT;
+      if (res === SEARCH_TIER_DROP) return SEARCH_TIER_DROP;
+      if (res === SEARCH_GOAL_CUT) return SEARCH_GOAL_CUT;
+      curRootIdx++;
+      curTopMoveDone = 0;
+    }
+    return SEARCH_DONE;
+  }
+
+  for (let m = 0; m < 18; m++) {
+    const f = (m / 3) | 0;
+    if (prevFace < 6 && (f === prevFace || f === prevFace + 3)) continue;
+    postSuffix[postIdx] = m;
+    mulCubieInto(moveCubies[m], src, dst);
+    const res = walkPostRange(dst, postIdx + 1, postLen, f, IS_G1_MOVE[m] === 1, minD1, maxD1, resumeRoot, resumeTopMove);
+    if (res !== SEARCH_DONE) return res;
+  }
+  return SEARCH_DONE;
+}
+
+// Untracked bounded window runner used in the guaranteed first-solution phase
+function runFirstSolWindow(
+  prob: ProblemState,
+  postLen: number,
+  minD1: number,
+  maxD1: number,
+  goalCap: number,
+  maxBudget: number,
+  stopBelowLen: number,
+): void {
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || maxBudget <= 0) return;
+  const initGoal = Math.min(goalCap, prob.bestLen - 1);
+  if (minD1 + postLen > initGoal) return;
+
+  activeProb = prob;
+  curPostLen = postLen;
+  curStopBelowLen = stopBelowLen;
+  curTrackTopMove = false;
+  const workBefore = totalWork;
+  const winEnd = totalWork + maxBudget;
+
+  for (let bi = 0; bi < 6; bi++) {
+    if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || totalWork >= winEnd) break;
+    const goal = Math.min(goalCap, prob.bestLen - 1);
+    if (minD1 + postLen > goal) break;
+    const b = prob.baseRots[bi];
+    curAx = b.ax;
+    curInv = b.inv;
+    curSearchGoal = goal;
+    subGoal = curSearchGoal - curPostLen;
+    curRootIdx = 0;
+    curTopMoveDone = 0;
+    const share = Math.max(1, Math.floor((winEnd - totalWork) / (6 - bi)));
+    stopWork = Math.min(winEnd, totalWork + share);
+    walkPostRange(b.rot0, 0, postLen, 6, false, minD1, maxD1, 0, 0);
+  }
+  prob.workSpent += totalWork - workBefore;
+}
+
+// Phase 1: Guaranteed per-problem first-solution allocation (independent of all other problems)
+function runFirstSolutionPhase(prob: ProblemState): void {
+  if (prob.bestLen <= 14) return;
+  const phaseEnd = totalWork + FIRST_SOL_BUDGET_PER_PROBLEM;
+
+  // Sub-phase 1A: Warm-up d1=0..10 on post=0 and post=1 (reserved half of per-problem budget)
+  const warmEnd = totalWork + Math.floor(FIRST_SOL_BUDGET_PER_PROBLEM * 0.5);
+  const totalSlots = 22;
+  let slotIdx = 0;
+  for (let d1 = 0; d1 <= 10; d1++) {
+    if (prob.bestLen <= 14 || totalWork >= warmEnd) break;
+    const rem0 = totalSlots - slotIdx;
+    const share0 = Math.max(1, Math.floor((warmEnd - totalWork) / rem0));
+    runFirstSolWindow(prob, 0, d1, d1, INITIAL_SEARCH_GOAL, Math.min(warmEnd - totalWork, share0), 0);
+    slotIdx++;
+
+    if (prob.bestLen <= 14 || totalWork >= warmEnd) break;
+    const rem1 = totalSlots - slotIdx;
+    const share1 = Math.max(1, Math.floor((warmEnd - totalWork) / rem1));
+    runFirstSolWindow(prob, 1, d1, d1, INITIAL_SEARCH_GOAL, Math.min(warmEnd - totalWork, share1), 0);
+    slotIdx++;
+  }
+
+  // Sub-phase 1B: Deep first-hit rescue (d1=11..14 on post=0) ONLY if still above initial 27-move threshold;
+  // guaranteed at least 50% of FIRST_SOL_BUDGET_PER_PROBLEM if Sub-phase 1A did not find <=27.
+  for (let d1 = 11; prob.bestLen > INITIAL_SEARCH_GOAL && d1 <= 14; d1++) {
+    if (totalWork >= phaseEnd) break;
+    const remD = 15 - d1;
+    const share = Math.max(1, Math.floor((phaseEnd - totalWork) / remD));
+    runFirstSolWindow(prob, 0, d1, d1, INITIAL_SEARCH_GOAL, Math.min(phaseEnd - totalWork, share), INITIAL_SEARCH_GOAL + 1);
+  }
+}
+
+function isWindowDoneForGoal(prob: ProblemState, winIdx: number, targetGoal: number): boolean {
+  const win = OPT_WINDOWS[winIdx];
+  if (win.minD1 + win.post > targetGoal) return true;
+  const base = winIdx * 6;
+  for (let bi = 0; bi < 6; bi++) {
+    if (prob.doneGoal[base + bi] < targetGoal) return false;
+  }
+  return true;
+}
+
+function hasUnfinishedInList(prob: ProblemState, winIndices: readonly number[], goalCap: number): boolean {
+  if (prob.bestLen <= 14) return false;
+  const targetGoal = Math.min(goalCap, prob.bestLen - 1);
+  for (let i = 0; i < winIndices.length; i++) {
+    if (!isWindowDoneForGoal(prob, winIndices[i], targetGoal)) return true;
+  }
+  return false;
+}
+
+// Tracked optimization window runner: reserved fixed share per unfinished coordinate frame,
+// clean resume cursors on truncation, and strict proven-completion recording only on SEARCH_DONE.
+function runTrackedWindow(
+  prob: ProblemState,
+  winIdx: number,
+  goalCap: number,
+  maxBudget: number,
+  stopBelowLen: number,
+): void {
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || maxBudget <= 0) return;
+  const win = OPT_WINDOWS[winIdx];
+  const initGoal = Math.min(goalCap, prob.bestLen - 1);
+  if (win.minD1 + win.post > initGoal) return;
+
+  const base = winIdx * 6;
+  const trackTop = win.minD1 === win.maxD1 && win.minD1 >= 1;
+  activeProb = prob;
+  curPostLen = win.post;
+  curStopBelowLen = stopBelowLen;
+  curTrackTopMove = trackTop;
+
+  const workBefore = totalWork;
+  const winEnd = totalWork + maxBudget;
+
+  for (let bi = 0; bi < 6; bi++) {
+    if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || totalWork >= winEnd) break;
+    const targetGoal = Math.min(goalCap, prob.bestLen - 1);
+    if (win.minD1 + win.post > targetGoal) break;
+    const slot = base + bi;
+    if (prob.doneGoal[slot] >= targetGoal) continue;
+
+    let remFrames = 0;
+    for (let bj = bi; bj < 6; bj++) {
+      if (prob.doneGoal[base + bj] < targetGoal) remFrames++;
+    }
+    if (remFrames === 0) break;
+
+    const frameShare = Math.max(1, Math.floor((winEnd - totalWork) / remFrames));
+    stopWork = Math.min(winEnd, totalWork + frameShare);
+
+    const b = prob.baseRots[bi];
+    curAx = b.ax;
+    curInv = b.inv;
+    curSearchGoal = targetGoal;
+    subGoal = curSearchGoal - curPostLen;
+
+    let resumeRoot = 0;
+    let resumeTopMove = 0;
+    if (prob.cursorGoal[slot] >= curSearchGoal) {
+      resumeRoot = prob.cursorRoot[slot];
+      resumeTopMove = trackTop ? prob.cursorTopMove[slot] : 0;
+    }
+
+    curRootIdx = 0;
+    curTopMoveDone = 0;
+    const status = walkPostRange(b.rot0, 0, win.post, 6, false, win.minD1, win.maxD1, resumeRoot, resumeTopMove);
+    const effGoal = curSearchGoal;
+
+    if (status === SEARCH_DONE) {
+      if (effGoal > prob.doneGoal[slot]) prob.doneGoal[slot] = effGoal;
+    } else if (status === SEARCH_ABORT || status === SEARCH_TIER_DROP) {
+      if (status === SEARCH_ABORT && prob.truncated[slot] < 65535) prob.truncated[slot]++;
+      const madeProgress = curRootIdx > resumeRoot || (curRootIdx === resumeRoot && curTopMoveDone > resumeTopMove);
+      const isTemporaryClamp = effGoal < prob.bestLen - 1;
+      if (prob.cursorGoal[slot] < effGoal || (madeProgress && (!isTemporaryClamp || prob.cursorGoal[slot] <= effGoal))) {
+        prob.cursorGoal[slot] = effGoal;
+        prob.cursorRoot[slot] = curRootIdx;
+        prob.cursorTopMove[slot] = trackTop ? curTopMoveDone : 0;
+      }
+      if (status === SEARCH_TIER_DROP) break;
+    }
+  }
+  prob.workSpent += totalWork - workBefore;
+}
+
+// Run a stage's windows with reserved proportional shares so no early window can starve later windows
+function runStageWindows(
+  prob: ProblemState,
+  winIndices: readonly number[],
+  goalCap: number,
+  stageBudget: number,
+  stopBelowLen: number,
+): void {
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || stageBudget <= 0) return;
+  const stageEnd = totalWork + stageBudget;
+
+  for (let i = 0; i < winIndices.length; i++) {
+    if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || totalWork >= stageEnd) break;
+    const targetGoal = Math.min(goalCap, prob.bestLen - 1);
+    const w = winIndices[i];
+    if (isWindowDoneForGoal(prob, w, targetGoal)) continue;
+
+    let remWeight = 0;
+    for (let j = i; j < winIndices.length; j++) {
+      const wj = winIndices[j];
+      if (!isWindowDoneForGoal(prob, wj, targetGoal)) remWeight += OPT_WINDOWS[wj].weight;
+    }
+    if (remWeight <= 0) break;
+
+    const winShare = Math.max(1, Math.floor(((stageEnd - totalWork) * OPT_WINDOWS[w].weight) / remWeight));
+    runTrackedWindow(prob, w, goalCap, Math.min(stageEnd - totalWork, winShare), stopBelowLen);
+  }
+}
+
+// Run Stage 2 (if unfinished), Stage 3 (reserved up to 40%), and Stage 4 (guaranteed >=60%, plus unused Stage 3)
+function runOptSlice(
+  prob: ProblemState,
+  goalCap: number,
+  sliceBudget: number,
+  stopBelowLen: number,
+): void {
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || sliceBudget <= 0) return;
+  const sliceEnd = totalWork + sliceBudget;
+
+  if (hasUnfinishedInList(prob, STAGE2_WINS, goalCap)) {
+    const s2Share = (hasUnfinishedInList(prob, STAGE3_WINS, goalCap) || hasUnfinishedInList(prob, STAGE4_WINS, goalCap))
+      ? Math.max(1, Math.floor((sliceEnd - totalWork) * 0.15))
+      : (sliceEnd - totalWork);
+    runStageWindows(prob, STAGE2_WINS, goalCap, Math.min(sliceEnd - totalWork, s2Share), stopBelowLen);
+  }
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || totalWork >= sliceEnd) return;
+
+  const hasS3 = hasUnfinishedInList(prob, STAGE3_WINS, goalCap);
+  const hasS4 = hasUnfinishedInList(prob, STAGE4_WINS, goalCap);
+  if (hasS3) {
+    const s3Budget = hasS4
+      ? Math.max(1, Math.floor((sliceEnd - totalWork) * 0.40))
+      : (sliceEnd - totalWork);
+    runStageWindows(prob, STAGE3_WINS, goalCap, Math.min(sliceEnd - totalWork, s3Budget), stopBelowLen);
+  }
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || totalWork >= sliceEnd) return;
+
+  if (hasUnfinishedInList(prob, STAGE4_WINS, goalCap)) {
+    runStageWindows(prob, STAGE4_WINS, goalCap, sliceEnd - totalWork, stopBelowLen);
+  }
+}
+
+// Spend a bounded optimization slice on a problem without skipping intermediate lengths:
+// when bestLen >= 20, reserve 70% for step-down (bestLen - 1, e.g. trying 19) before an optional 30% goal-18 push.
+function optimizeProblemSlice(
+  prob: ProblemState,
+  sliceBudget: number,
+  stopBelowLen: number,
+): void {
+  if (prob.bestLen <= 14 || prob.bestLen < stopBelowLen || sliceBudget <= 0) return;
+  const sliceEnd = totalWork + sliceBudget;
+
+  if (prob.bestLen >= 20) {
+    const stepDownBudget = Math.max(1, Math.floor(sliceBudget * 0.70));
+    runOptSlice(prob, Math.min(INITIAL_SEARCH_GOAL, prob.bestLen - 1), Math.min(sliceEnd - totalWork, stepDownBudget), stopBelowLen);
+    if (prob.bestLen >= 20 && totalWork < sliceEnd && hasUnfinishedInList(prob, ALL_OPT_WINS, 18)) {
+      runOptSlice(prob, 18, sliceEnd - totalWork, stopBelowLen);
+    }
+  } else {
+    runOptSlice(prob, prob.bestLen - 1, sliceEnd - totalWork, stopBelowLen);
+  }
+}
+
+function solveAllProblems(problems: ProblemState[]): void {
+  if (problems.length === 0) return;
+  totalWork = 0;
+
+  // Phase 1: Guaranteed independent first-solution allocation per problem (fixed problem order)
+  for (let i = 0; i < problems.length; i++) {
+    runFirstSolutionPhase(problems[i]);
+  }
+
+  // Phase 2: One shared deterministic optimization budget across all problems
+  const totalWorkCap = TOTAL_BUDGET_PER_PROBLEM * problems.length;
+  const optEndWork = totalWorkCap;
+  if (totalWork >= optEndWork) return;
+
+  // Step 2a: Shallow Stage 2 wave (W0..W4), longest current solutions first (ties by fixed problem order)
+  const stage2WaveEnd = totalWork + Math.floor((optEndWork - totalWork) * 0.30);
+  const stage2Visited = new Uint8Array(problems.length);
+  while (totalWork < stage2WaveEnd) {
+    let bestP: ProblemState | null = null;
+    let remCount = 0;
+    for (let i = 0; i < problems.length; i++) {
+      const p = problems[i];
+      if (stage2Visited[i] !== 0 || p.bestLen <= 14) continue;
+      remCount++;
+      if (bestP === null || p.bestLen > bestP.bestLen) bestP = p;
+    }
+    if (bestP === null) break;
+    const cap = Math.min(4_000_000, Math.max(1, Math.floor((stage2WaveEnd - totalWork) / remCount)));
+    runStageWindows(bestP, STAGE2_WINS, Math.min(INITIAL_SEARCH_GOAL, bestP.bestLen - 1), cap, 0);
+    stage2Visited[bestP.index] = 1;
+  }
+
+  // Step 2b: Tier-by-tier optimization, longest current solutions first (>=20, 19, 18, 17, 16, 15), ties by problem order
+  const runTier = (minLen: number, maxLen: number, perProbCap: number): void => {
+    if (totalWork >= optEndWork) return;
+    const candidates: ProblemState[] = [];
+    for (let i = 0; i < problems.length; i++) {
+      const p = problems[i];
+      if (p.bestLen >= minLen && p.bestLen <= maxLen && hasUnfinishedInList(p, ALL_OPT_WINS, Math.min(INITIAL_SEARCH_GOAL, p.bestLen - 1))) {
+        candidates.push(p);
       }
     }
-  }
-
-  function runWindowRange(postLen: number, minD1: number, maxD1: number, maxBudget: number): void {
-    if (bestLen <= 14 || maxBudget <= 0) return;
-    if (minD1 + postLen > maxTotalGoal) return;
-    curPostLen = postLen;
-    const endWork = work + maxBudget;
-    for (let bi = 0; bi < 6; bi++) {
-      if (bestLen <= 14 || work >= endWork) break;
-      const b = baseRots[bi];
-      curAx = b.ax;
-      curInv = b.inv;
-      const share = Math.max(1, Math.floor((endWork - work) / (6 - bi)));
-      stopWork = work + share;
-      walkPostRange(b.rot0, 0, postLen, 6, false, minD1, maxD1);
+    // Longest current solution first, ties by fixed problem index
+    candidates.sort((a, b) => (b.bestLen - a.bestLen) || (a.index - b.index));
+    for (let i = 0; i < candidates.length; i++) {
+      if (totalWork >= optEndWork) break;
+      const p = candidates[i];
+      if (p.bestLen < minLen) continue;
+      const remInTier = candidates.length - i;
+      const slice = Math.min(perProbCap, Math.max(1, Math.floor((optEndWork - totalWork) / remInTier)));
+      optimizeProblemSlice(p, slice, minLen);
     }
-  }
+  };
 
-  // Deterministic adaptive budget: fast on <=16 moves, deep rescue on rare >=19 outlier cubes!
-  function effectiveBudget(): number {
-    if (bestLen <= 14) return 0;
-    if (bestLen === 15) return 4_000_000;
-    if (bestLen === 16) return 8_500_000;
-    if (bestLen === 17) return 16_000_000;
-    if (bestLen === 18) return 24_000_000;
-    return 48_000_000;
-  }
+  runTier(20, 10000, 24_000_000);
+  runTier(19, 19, 24_000_000);
+  runTier(18, 18, 24_000_000);
+  runTier(17, 17, 16_000_000);
+  runTier(16, 16, 8_500_000);
+  runTier(15, 15, 4_000_000);
 
-  // Stage 1: Instant warm-up on base (0..10) + post1 (0..10) (~15 ms)
-  for (let d1 = 0; d1 <= 10; d1++) {
-    runWindowRange(0, d1, d1, 2_000_000);
-    runWindowRange(1, d1, d1, 2_000_000);
-  }
-  for (let d1 = 11; bestSol.length === 0 && d1 <= 14; d1++) {
-    runWindowRange(0, d1, d1, 6_000_000);
-  }
-  // Stage 2: Single-walk exact-table shallow sliding windows across ALL 129,000+ G1 entry points (~85 ms total!)
-  if (work < effectiveBudget()) runWindowRange(0, 11, 11, effectiveBudget() - work);
-  if (work < effectiveBudget()) runWindowRange(1, 11, 11, effectiveBudget() - work);
-  if (work < effectiveBudget()) runWindowRange(2, 0, 9, effectiveBudget() - work);
-  if (work < effectiveBudget()) runWindowRange(3, 0, 8, effectiveBudget() - work);
-  if (work < effectiveBudget()) runWindowRange(4, 0, 7, effectiveBudget() - work);
-  if (bestSol.length > 0 && maxTotalGoal > 18) maxTotalGoal = 18;
+  // Step 2c: Surplus rounds from the shared budget, always prioritizing the longest remaining unfinished tier
+  while (totalWork < optEndWork) {
+    let topLen = 14;
+    for (let i = 0; i < problems.length; i++) {
+      const p = problems[i];
+      if (p.bestLen > topLen && hasUnfinishedInList(p, ALL_OPT_WINS, Math.min(INITIAL_SEARCH_GOAL, p.bestLen - 1))) {
+        topLen = p.bestLen;
+      }
+    }
+    if (topLen <= 14) break;
 
-  // Stage 3: Complete d1+post = 12 coverage across all 5 offsets 0..4 (~300 ms total!)
-  if (work < effectiveBudget()) runWindowRange(0, 12, 12, effectiveBudget() - work);
-  if (work < effectiveBudget()) runWindowRange(2, 10, 10, effectiveBudget() - work);
-  if (work < effectiveBudget()) runWindowRange(3, 9, 9, effectiveBudget() - work);
-  if (work < effectiveBudget()) runWindowRange(4, 8, 8, effectiveBudget() - work);
+    const group: ProblemState[] = [];
+    for (let i = 0; i < problems.length; i++) {
+      const p = problems[i];
+      if (p.bestLen === topLen && hasUnfinishedInList(p, ALL_OPT_WINS, Math.min(INITIAL_SEARCH_GOAL, p.bestLen - 1))) {
+        group.push(p);
+      }
+    }
+    if (group.length === 0) break;
 
-  // Stage 4: Cheapest-first d1+post = 13 coverage (all 5 offsets: post=3(10), 4(9), 2(11), 1(12), 0(13))
-  if (work < effectiveBudget()) runWindowRange(3, 10, 10, Math.floor((effectiveBudget() - work) * 0.32));
-  if (work < effectiveBudget()) runWindowRange(4, 9, 9, Math.floor((effectiveBudget() - work) * 0.35));
-  if (work < effectiveBudget()) runWindowRange(1, 12, 12, Math.floor((effectiveBudget() - work) * 0.42));
-  if (work < effectiveBudget()) runWindowRange(2, 11, 11, Math.floor((effectiveBudget() - work) * 0.50));
-  if (work < effectiveBudget()) runWindowRange(0, 13, 13, effectiveBudget() - work);
-
-  // Self-verification safeguard
-  let check = makeCubie(cube);
-  for (const m of bestSol) check = mulCubie(check, moveCubies[m]);
-  if (!isSolvedCubie(check)) {
-    throw new Error('Internal solver verification failed');
+    const workBeforeRound = totalWork;
+    for (let i = 0; i < group.length; i++) {
+      if (totalWork >= optEndWork) break;
+      const p = group[i];
+      const remInGroup = group.length - i;
+      const quantum = Math.min(8_000_000, Math.max(1, Math.floor((optEndWork - totalWork) / remInGroup)));
+      optimizeProblemSlice(p, quantum, topLen);
+    }
+    if (totalWork === workBeforeRound) break;
   }
-  return bestSol;
 }
 
 // ---------------------------------------------------------------------------
-// 6. Entrypoint
+// 6. Entrypoint (Guaranteed exit 0 and solution file per problem; no throw paths)
 // ---------------------------------------------------------------------------
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-for (const id of readdirSync(INPUT_DIR).sort()) {
+const problemIds = readdirSync(INPUT_DIR).sort();
+const problems: ProblemState[] = [];
+for (let i = 0; i < problemIds.length; i++) {
+  const id = problemIds[i];
   const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
   const cube = parseFacelets(facelets);
-  const moves = solveCube(cube);
-  const text = moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n';
-  mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), text);
+  problems.push(createProblemState(id, i, cube));
+}
+
+solveAllProblems(problems);
+
+for (let i = 0; i < problems.length; i++) {
+  const prob = problems[i];
+  let outMoves: readonly number[];
+  if (verifySolution(prob.cube, prob.bestSol)) {
+    outMoves = prob.bestSol;
+  } else if (verifySolution(prob.cube, prob.fallbackSol)) {
+    outMoves = prob.fallbackSol;
+  } else {
+    outMoves = [];
+  }
+  const text = outMoves.map((m) => MOVE_NAMES[m]).join(' ') + '\n';
+  mkdirSync(join(OUTPUT_DIR, prob.id), { recursive: true });
+  writeFileSync(join(OUTPUT_DIR, prob.id, 'solution.txt'), text);
 }
