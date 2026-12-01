@@ -2325,6 +2325,281 @@ function solveAllProblems(problems: ProblemState[]): void {
 }
 
 // ---------------------------------------------------------------------------
+// 5c. Startup 4-Move Lookup Table & Post-Processing Solution Shortener
+//     Deterministically enumerates all 46,756 canonical <=4-move HTM words
+//     (46,741 unique states) into a 2.00 MiB open-addressed table keyed by
+//     the exact 6-coordinate bijection (cp, twist, sliceSorted, flip, u4, d4).
+// ---------------------------------------------------------------------------
+const SOLVED_D4 = encodeEdge4(makeCubie().ep, 4, false); // 1656
+const HT4_SIZE = 1 << 17; // 131,072 slots (~35.7% load factor)
+const HT4_MASK = HT4_SIZE - 1;
+const ht4KeyA = new Int32Array(HT4_SIZE);
+const ht4KeyB = new Int32Array(HT4_SIZE);
+const ht4KeyC = new Int32Array(HT4_SIZE);
+const ht4Val = new Int32Array(HT4_SIZE).fill(-1);
+
+function hashState4(kA: number, kB: number, kC: number): number {
+  let h = Math.imul(kA ^ 0x9e3779b9, 0x85ebca6b);
+  h = Math.imul(h ^ kB, 0xc2b2ae35);
+  h = Math.imul(h ^ kC, 0x27d4eb2f);
+  return ((h ^ (h >>> 16)) >>> 0) & HT4_MASK;
+}
+
+function lookupState4(kA: number, kB: number, kC: number): number {
+  let slot = hashState4(kA, kB, kC);
+  while (true) {
+    const v = ht4Val[slot];
+    if (v === -1) return -1;
+    if (ht4KeyA[slot] === kA && ht4KeyB[slot] === kB && ht4KeyC[slot] === kC) return v;
+    slot = (slot + 1) & HT4_MASK;
+  }
+}
+
+function unpackMoves4(packed: number): number[] {
+  const len = packed & 7;
+  const out = new Array<number>(len);
+  for (let i = 0; i < len; i++) out[i] = (packed >>> (3 + i * 5)) & 31;
+  return out;
+}
+
+// Deterministic BFS build at startup (depths 0..4 in fixed canonical move order)
+{
+  const MAX_Q = 3600; // exact depths 0..3 count = 1 + 18 + 243 + 3240 = 3502
+  const qCp = new Uint16Array(MAX_Q);
+  const qTw = new Uint16Array(MAX_Q);
+  const qFl = new Uint16Array(MAX_Q);
+  const qSs = new Uint16Array(MAX_Q);
+  const qU4 = new Uint16Array(MAX_Q);
+  const qD4 = new Uint16Array(MAX_Q);
+  const qVal = new Int32Array(MAX_Q);
+  const qPf = new Uint8Array(MAX_Q);
+
+  const s0 = hashState4(0, 0, SOLVED_D4);
+  ht4KeyA[s0] = 0;
+  ht4KeyB[s0] = 0;
+  ht4KeyC[s0] = SOLVED_D4;
+  ht4Val[s0] = 0;
+  qD4[0] = SOLVED_D4;
+  qPf[0] = 6;
+
+  let head = 0;
+  let tail = 1;
+  while (head < tail) {
+    const cp = qCp[head];
+    const tw = qTw[head];
+    const fl = qFl[head];
+    const ss = qSs[head];
+    const u4 = qU4[head];
+    const d4 = qD4[head];
+    const val = qVal[head];
+    const pf = qPf[head];
+    head++;
+
+    const depth = val & 7;
+    const nd = depth + 1;
+    const moves = P1_NEXT_MOVES[pf];
+    const cpBase = cp * 18;
+    const twBase = tw * 18;
+    const flBase = fl * 18;
+    const ssBase = ss * 18;
+    const u4Base = u4 * 18;
+    const d4Base = d4 * 18;
+    const shift = 3 + depth * 5;
+    const valBase = (val & ~7) | nd;
+
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      const ncp = cpMove[cpBase + m];
+      const ntw = twistMove[twBase + m];
+      const nfl = flipMove[flBase + m];
+      const nss = sliceSortedMove[ssBase + m];
+      const nu4 = u4Move[u4Base + m];
+      const nd4 = d4Move[d4Base + m];
+      const kA = (ncp << 12) | ntw;
+      const kB = (nss << 11) | nfl;
+      const kC = (nu4 << 14) | nd4;
+      const nval = valBase | (m << shift);
+
+      let slot = hashState4(kA, kB, kC);
+      let exists = false;
+      while (true) {
+        const cur = ht4Val[slot];
+        if (cur === -1) break;
+        if (ht4KeyA[slot] === kA && ht4KeyB[slot] === kB && ht4KeyC[slot] === kC) {
+          exists = true;
+          break;
+        }
+        slot = (slot + 1) & HT4_MASK;
+      }
+      if (!exists) {
+        ht4KeyA[slot] = kA;
+        ht4KeyB[slot] = kB;
+        ht4KeyC[slot] = kC;
+        ht4Val[slot] = nval;
+        if (nd < 4) {
+          qCp[tail] = ncp;
+          qTw[tail] = ntw;
+          qFl[tail] = nfl;
+          qSs[tail] = nss;
+          qU4[tail] = nu4;
+          qD4[tail] = nd4;
+          qVal[tail] = nval;
+          qPf[tail] = (m / 3) | 0;
+          tail++;
+        }
+      }
+    }
+  }
+}
+
+const SHORTENER_MITM_NODE_CAP = 2_000_000;
+const shortenerXPath = new Uint8Array(8);
+let shortenerNodes = 0;
+
+function isShortenerPruned(cp: number, tw: number, fl: number, ss: number, maxDist: number): boolean {
+  const sl = (ss / 24) | 0;
+  const fs0 = flipSliceRawToSym[(sl << 11) | fl];
+  const fsCls = fs0 >>> 4;
+  if (flipSlicePrun[fsCls] > maxDist) return true;
+  const pIdx = fsCls * N_TWIST + twistConj[(tw << 4) | (fs0 & 15)];
+  if (((p1Prun[pIdx >>> 1] >>> ((pIdx & 1) << 2)) & 15) > maxDist) return true;
+  const ce = cpRawToSym[cp];
+  const cIdx = (ce >>> 4) * N_TWIST + twistConj[(tw << 4) | (ce & 15)];
+  if (((cornerPrun[cIdx >>> 1] >>> ((cIdx & 1) << 2)) & 15) > maxDist) return true;
+  return false;
+}
+
+function searchMitm4(
+  cp: number,
+  tw: number,
+  fl: number,
+  ss: number,
+  u4: number,
+  d4: number,
+  rem: number,
+  prevFace: number,
+  depth: number,
+  maxPLen: number,
+): number[] | null {
+  if (shortenerNodes >= SHORTENER_MITM_NODE_CAP) return null;
+  shortenerNodes++;
+  if (rem === 0) {
+    const packed = lookupState4((cp << 12) | tw, (ss << 11) | fl, (u4 << 14) | d4);
+    if (packed !== -1 && (packed & 7) <= maxPLen) {
+      const repl = unpackMoves4(packed);
+      for (let i = depth - 1; i >= 0; i--) repl.push(INV_MOVE[shortenerXPath[i]]);
+      return simplifyMoves(repl);
+    }
+    return null;
+  }
+  if (isShortenerPruned(cp, tw, fl, ss, maxPLen + rem)) return null;
+
+  const moves = P1_NEXT_MOVES[prevFace];
+  const cpBase = cp * 18;
+  const twBase = tw * 18;
+  const flBase = fl * 18;
+  const ssBase = ss * 18;
+  const u4Base = u4 * 18;
+  const d4Base = d4 * 18;
+  const nrem = rem - 1;
+  for (let i = 0; i < moves.length; i++) {
+    if (shortenerNodes >= SHORTENER_MITM_NODE_CAP) return null;
+    const m = moves[i];
+    shortenerXPath[depth] = m;
+    const hit = searchMitm4(
+      cpMove[cpBase + m],
+      twistMove[twBase + m],
+      flipMove[flBase + m],
+      sliceSortedMove[ssBase + m],
+      u4Move[u4Base + m],
+      d4Move[d4Base + m],
+      nrem,
+      (m / 3) | 0,
+      depth + 1,
+      maxPLen,
+    );
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+function shortenProblemSolution(prob: ProblemState): void {
+  if (prob.bestLen < 5) return;
+  let cur = prob.bestSol.slice();
+  shortenerNodes = 0;
+
+  while (cur.length >= 5) {
+    let improved = false;
+
+    // Pass A: Direct 4-move lookup across every contiguous segment of length >= 5 (5..cur.length),
+    // fixed scan order: start ascending (0..L-5), end ascending (start+5..L).
+    for (let start = 0; start + 5 <= cur.length && !improved; start++) {
+      let cp = 0, tw = 0, fl = 0, ss = 0, u4 = 0, d4 = SOLVED_D4;
+      for (let end = start + 1; end <= cur.length; end++) {
+        const m = cur[end - 1];
+        cp = cpMove[cp * 18 + m];
+        tw = twistMove[tw * 18 + m];
+        fl = flipMove[fl * 18 + m];
+        ss = sliceSortedMove[ss * 18 + m];
+        u4 = u4Move[u4 * 18 + m];
+        d4 = d4Move[d4 * 18 + m];
+        const segLen = end - start;
+        if (segLen < 5) continue;
+        const packed = lookupState4((cp << 12) | tw, (ss << 11) | fl, (u4 << 14) | d4);
+        if (packed !== -1 && (packed & 7) < segLen) {
+          const repl = unpackMoves4(packed);
+          const cand = simplifyMoves([...cur.slice(0, start), ...repl, ...cur.slice(end)]);
+          if (cand.length < cur.length && verifySolution(prob.cube, cand)) {
+            cur = cand;
+            improved = true;
+            break;
+          }
+        }
+      }
+    }
+    if (improved) continue;
+
+    // Pass B: Bounded deterministic MITM via the 4-move table for 6..9-move segments
+    // (W * X = P => replace W by P * X^-1 of length <= segLen - 1), fixed order: xLen 1..4, segLen (5+xLen)..min(9,L), start 0..L-segLen.
+    const maxMitmSeg = cur.length < 9 ? cur.length : 9;
+    for (let xLen = 1; xLen <= 4 && !improved && shortenerNodes < SHORTENER_MITM_NODE_CAP; xLen++) {
+      const minSeg = 5 + xLen;
+      for (let segLen = minSeg; segLen <= maxMitmSeg && !improved && shortenerNodes < SHORTENER_MITM_NODE_CAP; segLen++) {
+        const maxPLen = segLen - 1 - xLen < 4 ? segLen - 1 - xLen : 4;
+        for (let start = 0; start + segLen <= cur.length && shortenerNodes < SHORTENER_MITM_NODE_CAP; start++) {
+          let cp = 0, tw = 0, fl = 0, ss = 0, u4 = 0, d4 = SOLVED_D4;
+          for (let i = 0; i < segLen; i++) {
+            const m = cur[start + i];
+            cp = cpMove[cp * 18 + m];
+            tw = twistMove[tw * 18 + m];
+            fl = flipMove[fl * 18 + m];
+            ss = sliceSortedMove[ss * 18 + m];
+            u4 = u4Move[u4 * 18 + m];
+            d4 = d4Move[d4 * 18 + m];
+          }
+          const repl = searchMitm4(cp, tw, fl, ss, u4, d4, xLen, 6, 0, maxPLen);
+          if (repl !== null && repl.length < segLen) {
+            const cand = simplifyMoves([...cur.slice(0, start), ...repl, ...cur.slice(start + segLen)]);
+            if (cand.length < cur.length && verifySolution(prob.cube, cand)) {
+              cur = cand;
+              improved = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (!improved) break;
+  }
+
+  if (cur.length < prob.bestLen && verifySolution(prob.cube, cur)) {
+    prob.bestSol = cur;
+    prob.bestLen = cur.length;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 6. Entrypoint (Guaranteed exit 0 and solution file per problem; no throw paths)
 // ---------------------------------------------------------------------------
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -2340,6 +2615,10 @@ for (let i = 0; i < problemIds.length; i++) {
 }
 
 solveAllProblems(problems);
+
+for (let i = 0; i < problems.length; i++) {
+  shortenProblemSolution(problems[i]);
+}
 
 for (let i = 0; i < problems.length; i++) {
   const prob = problems[i];
